@@ -1,0 +1,12 @@
+# Compiled CUDA shared libraries
+*.so
+
+# Downloaded datasets
+data/
+
+# Temporary benchmark results
+baseline_results.npz
+
+# Python cache
+__pycache__/
+*.pyc
