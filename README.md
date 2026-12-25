@@ -8,7 +8,7 @@ The project has three cumulative stages:
 | Stage | Question | Status |
 |---|---|---|
 | 1 | Where is Lloyd's algorithm slow, and does GPU acceleration speed up the *entire* run? | Done |
-| 2 | Which GPU optimization improves end-to-end K-Means, and when does it fail to help? | Planned |
+| 2 | Which GPU optimization improves end-to-end K-Means, and when does it fail to help? | Done |
 | 3 | For the same runtime budget: one fast run, more restarts, or a better initialization? | Planned |
 
 ---
@@ -17,19 +17,24 @@ The project has three cumulative stages:
 
 | File | Description |
 |---|---|
-| `Stage1_Baseline.ipynb` | Stage 1 notebook. Reproduces all Stage 1 tables and figures. |
-| `kmeans.cu` | CUDA source of the first GPU version (Part A). The notebook also writes it with `%%writefile`. |
+| `Stage1_Baseline.ipynb` | Stage 1 (Parts A + B), plus the Stage 2 **centroid-update** study at the end (sections S2.1–S2.6). |
+| `Stage2_Tiling_CentroidReuse.ipynb` | Stage 2 **assignment** study: centroid tiling in shared memory. |
+| `kmeans.cu` | CUDA source of the first GPU version (Stage 1, Part A). |
+| `kmeans_gpu.cu` | CUDA source of the Stage 1 Part B implementation (the Stage 2 baseline). |
+| `kmeans_gpu_tiled.cu`, `kmeans_gpu_tile{1,2,4,5,10}.cu` | Tiled assignment kernel, one file per centroid tile size. |
 | `README.md` | This file. |
 
-The notebook writes and compiles its CUDA sources itself (`kmeans.cu` for Part A, `kmeans_gpu.cu` for Part B), so no separate build step is needed.
+The notebooks write and compile their CUDA sources themselves (`%%writefile` + `nvcc`), so no separate build step is needed. The update study writes `kmeans_gpu_v2.cu`.
 
 ---
 
 ## How to run
 
-1. Open `Stage1_Baseline.ipynb` in Google Colab: **File → Open notebook → GitHub** → this repository.
+1. Open a notebook in Google Colab: **File → Open notebook → GitHub** → this repository.
 2. Select a GPU: **Runtime → Change runtime type → T4 GPU**.
-3. Run everything: **Runtime → Run all**. A full run takes about 10–15 minutes.
+3. Run it:
+   - `Stage1_Baseline.ipynb`: **Runtime → Run all** (Stage 1 + the Stage 2 update study, about 30 minutes).
+   - `Stage2_Tiling_CentroidReuse.ipynb`: select the cell **"Cell 42 – Check Git Status"** and use **Runtime → Run before** (about 10–15 minutes). The cells from Cell 42 on are Git commands, not experiments.
 
 Run the cells **in order** (Run all). The CUDA libraries are compiled by earlier cells, so running a later cell on its own fails with "cannot open shared object file".
 
@@ -93,6 +98,42 @@ Full analysis: section **B9** at the end of `Stage1_Baseline.ipynb`.
 
 ---
 
+## Stage 2 summary
+
+Stage 1 showed that on the GPU the assignment step takes ~91% of the time and the atomic centroid update ~5%.
+Stage 2 optimized both, with the same data, the same seed-42 initial centers, tolerance and iteration limit for every comparison.
+
+**Centroid update** (`Stage1_Baseline.ipynb`, S2.1–S2.6). Three update modes in `kmeans_gpu_v2.cu`: Stage 1 global atomics (baseline), a two-pass reduction (per-block partial sums in shared memory + a cross-block pass), and privatized atomics (shared-memory sums + one atomic per block and element).
+
+| N = 60,000, K = 10 | Update per iteration | vs. atomics |
+|---|---|---|
+| Global atomics (Stage 1) | 1.29 ms | 1.00× |
+| Two-pass reduction | 1.74 ms | 0.74× |
+| Privatized atomics | 1.70 ms | 0.76× |
+
+- Both reductions are slower on the update for every N and K tested (about 0.26× at N = 5,000 and 0.3× at K = 50); end-to-end time changes stay within run-to-run noise (±6%), because the update is ~5% of runtime.
+- The atomic update time is almost flat in K (1.24 ms at K = 2 vs 1.50 ms at K = 50): atomics on 7,840 *different* addresses are cheap on the T4. Atomics on a *single* address are not: 32 µs vs 7 µs for a block reduction (Nsight Compute).
+- Nsight Compute: the shared-memory pass reaches only 48.7% occupancy (31.7 KB of shared memory per block, 2 blocks per SM) and reads ~25% more DRAM data than the atomic kernel. Reading X once already costs ≥ 0.59 ms at peak bandwidth, so even an ideal update could gain at most ~2× on 5% of the runtime.
+
+**Assignment** (`Stage2_Tiling_CentroidReuse.ipynb`). Centroids are loaded into shared memory in tiles of `TILE_K` centers; each thread then computes its distances from shared memory.
+
+| Assignment speedup vs. baseline | N = 1,000 | 5,000 | 20,000 | 60,000 |
+|---|---|---|---|---|
+| TILE_K = 2 | 1.01× | 1.00× | 1.03× | 1.07× |
+| TILE_K = 4 | 0.96× | 0.88× | 0.93× | 0.93× |
+
+- All tiled variants reproduce the baseline exactly (0 label mismatches, identical iterations, inertia relative difference ≤ 3.4e-9).
+- The gain is at most 7%: in the baseline, all threads of a warp already read the same centroid value at once (a cached broadcast), so centroid reuse saves little, while the main cost, each thread reading its own row of X (uncoalesced), is unchanged.
+
+**Conclusion.** Neither optimization gives a substantial end-to-end speedup on the T4. The update is too small a share of the runtime and is already handled efficiently by global atomics; the assignment is limited by uncoalesced reads of X, which centroid tiling does not change. A larger gain would need a different data layout or a matrix-product formulation of the distances (not tested). Full analyses: S2.2–S2.6 in `Stage1_Baseline.ipynb` and Cell 41b in `Stage2_Tiling_CentroidReuse.ipynb`.
+
+---
+
 ## Team and contributions
 
-Contributions of each team member are documented in the Git history and pull requests of this repository.
+| Stage | selin8803 | rashaod |
+|---|---|---|
+| 1 | Part A: CPU K-Means baseline, correctness tests, first CUDA version | Part B: CUDA K-Means with data resident on the GPU, CUDA-event timing breakdown, N/K scaling, failure case, fair CPU baseline |
+| 2 | Centroid tiling / reuse in the assignment kernel | Two-pass reduction and privatized atomics in the centroid update, ablation, Nsight Compute profiling |
+
+Details are in the Git history and pull requests of this repository.
